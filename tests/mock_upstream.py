@@ -23,6 +23,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, "saw:" + auth)
         elif self.path.startswith("/big"):
             self._send(200, b"x" * 2_000_000)
+        elif self.path.startswith("/?"):
+            self._send(200, "path=" + self.path) if auth == "Bearer " + TOKEN else self._send(401, "unauthorized")
         else:
             self._send(404, "nope")
 

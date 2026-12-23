@@ -84,6 +84,11 @@ try:
     check("E6 oversize body 413", status(raw("POST /gw/mock/x HTTP/1.1\r\nContent-Length: 101\r\n\r\n" + "a" * 101)) == 413)
     check("E7 chunked rejected 400", status(raw("POST /gw/mock/x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")) == 400)
     check("E8 absolute-URI request 403", status(raw("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")) == 403)
+    check("E9 duplicate Content-Length rejected 400", status(raw("POST /gw/mock/x HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhi")) == 400)
+    check("E10 fragment '#' in path 400", status(raw("GET /gw/mock/ok#frag HTTP/1.1\r\n\r\n")) == 400)
+    check("E11 double-slash '//' in path 400", status(raw("GET /gw/mock//evil.com HTTP/1.1\r\n\r\n")) == 400)
+    q = raw("GET /gw/mock?hello=world HTTP/1.1\r\nHost: x\r\n\r\n")
+    check("D3 query without trailing slash reaches upstream intact", status(q) == 200 and q.endswith(b"path=/?hello=world"), q[:140])
 
     # F/G redaction + response cap
     f = raw("GET /gw/mock/echo HTTP/1.1\r\n\r\n")

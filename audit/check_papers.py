@@ -6,7 +6,7 @@ Finds `Title (arXiv:ID)`, `[Title](https://arxiv.org/abs/ID)` and `**Title** (ar
 fetches the real titles in one batched call, fuzzy-compares, and prints/writes a table.
 Network failure exits 2 (CI treats the step as non-gating).
 """
-import difflib, glob, os, re, sys, urllib.request, xml.etree.ElementTree as ET
+import argparse, difflib, glob, os, re, sys, urllib.request, xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ID = r"(\d{4}\.\d{4,5})"
@@ -18,7 +18,8 @@ PATTERNS = [
 def collect(base):
     seen = {}   # id -> set of (file, listed title)
     for path in sorted(glob.glob(os.path.join(base, "*.md"))):
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
         for pat in PATTERNS:
             for m in pat.finditer(text):
                 title, aid = m.group(1).strip(" -:*0123456789.\t"), m.group(2)
@@ -28,15 +29,25 @@ def collect(base):
     return seen
 
 def fetch(ids):
+    if not ids:
+        return {}
     url = "https://export.arxiv.org/api/query?max_results=%d&id_list=%s" % (len(ids), ",".join(ids))
     with urllib.request.urlopen(url, timeout=60) as r:
         root = ET.fromstring(r.read())
     ns = {"a": "http://www.w3.org/2005/Atom"}
     out = {}
     for e in root.findall("a:entry", ns):
-        aid = re.search(r"abs/(\d{4}\.\d{4,5})", e.find("a:id", ns).text).group(1)
-        out[aid] = {"title": " ".join(e.find("a:title", ns).text.split()),
-                    "abstract": " ".join(e.find("a:summary", ns).text.split())}
+        id_el = e.find("a:id", ns)
+        title_el = e.find("a:title", ns)
+        sum_el = e.find("a:summary", ns)
+        if id_el is None or not id_el.text or title_el is None or not title_el.text:
+            continue
+        m = re.search(r"abs/(\d{4}\.\d{4,5})", id_el.text)
+        if not m:
+            continue
+        aid = m.group(1)
+        out[aid] = {"title": " ".join(title_el.text.split()),
+                    "abstract": " ".join((sum_el.text or "").split()) if sum_el is not None else ""}
     return out
 
 STOP = {"the", "a", "an", "of", "for", "and", "in", "on", "to", "with", "from", "via", "llm", "llms", "language", "models", "model", "large"}
@@ -54,10 +65,18 @@ def score(listed, actual):
 
 def junk(t): return t.startswith(("From ", ")")) or len(t) < 8
 
-def main():
-    base = os.path.join(ROOT, sys.argv[sys.argv.index("--dir") + 1]) if "--dir" in sys.argv else os.path.join(ROOT, "research")
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dir", default="research", help="Directory of markdown notes to scan (relative to repo root or absolute)")
+    ap.add_argument("--md", help="Write the markdown report table to this file")
+    ap.add_argument("--abstracts", help="Save fetched paper titles and abstracts to this directory")
+    args = ap.parse_args(argv)
+    base = args.dir if os.path.isabs(args.dir) else os.path.join(ROOT, args.dir)
     seen = collect(base)
     ids = sorted(seen)
+    if not ids:
+        print("0 distinct IDs found in", base)
+        return
     try:
         real = fetch(ids)
     except Exception as e:
@@ -85,12 +104,14 @@ def main():
     summary = "%d distinct IDs: %d ok, %d shortened/paraphrased, %d wrong title, %d no usable title, %d not found" % (
         len(ids), counts["ok"], counts["paraphrased"], counts["wrong"], counts["no title"], counts["missing"])
     print(table); print("\n" + summary)
-    if "--md" in sys.argv:
-        open(sys.argv[sys.argv.index("--md") + 1], "w").write(table + "\n\n" + summary + "\n")
-    if "--abstracts" in sys.argv:
-        d = sys.argv[sys.argv.index("--abstracts") + 1]; os.makedirs(d, exist_ok=True)
+    if args.md:
+        with open(args.md, "w", encoding="utf-8") as fh:
+            fh.write(table + "\n\n" + summary + "\n")
+    if args.abstracts:
+        os.makedirs(args.abstracts, exist_ok=True)
         for aid, r in real.items():
-            open(os.path.join(d, aid + ".txt"), "w").write(r["title"] + "\n\n" + r["abstract"] + "\n")
+            with open(os.path.join(args.abstracts, aid + ".txt"), "w", encoding="utf-8") as fh:
+                fh.write(r["title"] + "\n\n" + r["abstract"] + "\n")
 
 if __name__ == "__main__":
     main()

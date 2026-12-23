@@ -189,7 +189,8 @@ proc oneShot() =
     case a
     of "--run": lng = val()
     of "--timeout":
-      sb.timeoutSec = parseInt(val())
+      try: sb.timeoutSec = parseInt(val())
+      except ValueError: quit("--timeout must be an integer 1..600", 2)
     of "--net":
       let n = val()
       if n notin ["off", "proxy"]: quit("--net must be off or proxy", 2)
@@ -227,6 +228,7 @@ when isMainModule:
   if paramCount() >= 1 and paramStr(1) == "--gateways":
     try:
       let c = newHttpClient(timeout = 2000)
+      defer: c.close()
       echo c.getContent("http://" & sb.proxyAddr & "/gw")
     except CatchableError as e:
       echo $(%*{"error": "proxy not reachable at " & sb.proxyAddr})

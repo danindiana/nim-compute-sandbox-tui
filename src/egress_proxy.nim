@@ -13,7 +13,7 @@
 # any occurrence of an injected value in an upstream response body is redacted.
 # NOT a hardening claim by itself: secret isolation only holds if sandboxed code cannot
 # read the rules file or reach the network any other way (see README, deployment).
-import asyncdispatch, asyncnet, httpclient, json, net, nativesockets,
+import algorithm, asyncdispatch, asyncnet, httpclient, json, net, nativesockets,
        os, strutils, tables, times, uri
 
 const
@@ -51,6 +51,18 @@ proc logLine(parts: varargs[string]) =
 
 proc isLoopback(h: string): bool = h in ["127.0.0.1", "localhost", "::1"]
 
+proc parseHostPort(s: string): tuple[host: string, port: int] =
+  let lp = s.rsplit(':', 1)
+  if lp.len != 2 or lp[0].len == 0:
+    quit "invalid host:port: " & s, 2
+  try:
+    let p = parseInt(lp[1])
+    if p < 1 or p > 65535:
+      quit "port out of range (1..65535): " & s, 2
+    return (lp[0], p)
+  except ValueError:
+    quit "invalid port in host:port: " & s, 2
+
 proc loadRules(path: string): Rules =
   let full = path.expandTilde
   if not fileExists(full):
@@ -60,9 +72,9 @@ proc loadRules(path: string): Rules =
     quit "refusing to start: " & full & " must be mode 600 (it holds credentials)", 2
   let j = parseFile(full)
   let listen = j{"listen"}.getStr("127.0.0.1:8899")
-  let lp = listen.rsplit(':', 1)
-  result.host = lp[0]
-  result.port = parseInt(lp[1])
+  let hp = parseHostPort(listen)
+  result.host = hp.host
+  result.port = hp.port
   for d in j{"allow_domains"}: result.allowDomains.add d.getStr().toLowerAscii
   if j.hasKey("allow_ports"):
     for p in j["allow_ports"]: result.allowPorts.add p.getInt()
@@ -92,6 +104,8 @@ proc loadRules(path: string): Rules =
           let parts = v.getStr().splitWhitespace()
           if parts.len == 2 and parts[1].len >= 8: secretValues.add parts[1]
       result.gateways[alias] = gw
+  # Redact longest secret values first so full header values ("Bearer <tok>") are replaced before bare tokens
+  secretValues.sort(proc(a, b: string): int = cmp(b.len, a.len))
 
 proc domainAllowed(host: string): tuple[ok: bool, exact: bool] =
   let h = host.toLowerAscii
@@ -111,18 +125,36 @@ proc privateV4(ip: string): bool =
   except ValueError:
     return true
 
-proc resolveV4(host: string, port: int): string =
+proc resolveV4All(host: string, port: int): seq[string] =
   let ai = getAddrInfo(host, Port(port), AF_INET)
-  if ai == nil: return ""
-  result = getAddrString(ai.ai_addr)
-  freeAddrInfo(ai)
+  if ai == nil: return @[]
+  defer: freeAddrInfo(ai)
+  var cur = ai
+  while cur != nil:
+    if cur.ai_addr != nil:
+      let ip = getAddrString(cur.ai_addr)
+      if ip.len > 0 and ip notin result:
+        result.add ip
+    cur = cur.ai_next
 
 # ---------------------------------------------------------------- http helpers
 
+proc sanitizeHeaderVal(s: string): string =
+  result = newStringOfCap(s.len)
+  for ch in s:
+    if ch != '\r' and ch != '\L' and ch != '\0':
+      result.add ch
+
 proc reply(c: AsyncSocket, code: int, reason, ctype, body: string) {.async.} =
-  let head = "HTTP/1.1 " & $code & " " & reason & "\r\nContent-Type: " & ctype &
+  let safeCt = sanitizeHeaderVal(ctype)
+  let head = "HTTP/1.1 " & $code & " " & reason & "\r\nContent-Type: " & safeCt &
              "\r\nContent-Length: " & $body.len & "\r\nConnection: close\r\n\r\n"
   await c.send(head & body)
+
+proc safeClose(s: AsyncSocket) =
+  if not s.isClosed:
+    try: s.close()
+    except CatchableError: discard
 
 proc redact(s: string): string =
   result = s
@@ -131,10 +163,11 @@ proc redact(s: string): string =
 
 proc badPath(rest: string): bool =
   if rest.len > 2048: return true
+  if rest.startsWith("//"): return true
   for ch in rest:
-    if ch < ' ' or ch == '\x7f' or ch == '\\' or ch == ' ': return true
+    if ch < ' ' or ch == '\x7f' or ch == '\\' or ch == ' ' or ch == '#': return true
   let lower = rest.toLowerAscii
-  for bad in ["%2e", "%2f", "%5c", "%00", "%0d", "%0a"]:
+  for bad in ["%2e", "%2f", "%5c", "%00", "%0d", "%0a", "%23"]:
     if bad in lower: return true
   for seg in rest.split('?')[0].split('/'):
     if seg == "..": return true
@@ -164,8 +197,17 @@ proc handleGateway(c: AsyncSocket, meth, target: string, hdrs: seq[(string, stri
     return
   let rest0 = target[4 .. ^1]                       # after "/gw/"
   let slash = rest0.find('/')
-  let alias = if slash < 0: rest0.split('?')[0] else: rest0[0 ..< slash]
-  let tail = if slash < 0: "" else: rest0[slash .. ^1]
+  let qmark = rest0.find('?')
+  var alias, tail: string
+  if slash >= 0 and (qmark < 0 or slash < qmark):
+    alias = rest0[0 ..< slash]
+    tail = rest0[slash .. ^1]
+  elif qmark >= 0:
+    alias = rest0[0 ..< qmark]
+    tail = "/" & rest0[qmark .. ^1]
+  else:
+    alias = rest0
+    tail = ""
   if alias notin rules.gateways:
     logLine("GW", alias, "404 unknown alias")
     await c.reply(404, "Not Found", "text/plain", "unknown gateway alias\n")
@@ -185,11 +227,23 @@ proc handleGateway(c: AsyncSocket, meth, target: string, hdrs: seq[(string, stri
     return
   var body = ""
   if clen > 0:
-    let f = c.recv(clen)
-    if not await withTimeout(f, ReadTimeoutMs):
-      await c.reply(408, "Request Timeout", "text/plain", "body timeout\n")
-      return
-    body = f.read()
+    var remaining = clen
+    let deadline = epochTime() + float(ReadTimeoutMs) / 1000.0
+    while remaining > 0:
+      let leftMs = int((deadline - epochTime()) * 1000.0)
+      if leftMs <= 0:
+        await c.reply(408, "Request Timeout", "text/plain", "body timeout\n")
+        return
+      let f = c.recv(remaining)
+      if not await withTimeout(f, leftMs):
+        await c.reply(408, "Request Timeout", "text/plain", "body timeout\n")
+        return
+      let chunk = f.read()
+      if chunk.len == 0:
+        await c.reply(400, "Bad Request", "text/plain", "incomplete request body\n")
+        return
+      body.add chunk
+      remaining -= chunk.len
   # forward only a small safe set of client headers, then inject ours
   var fh = newHttpHeaders()
   for (k, v) in hdrs:
@@ -232,15 +286,15 @@ proc handleGateway(c: AsyncSocket, meth, target: string, hdrs: seq[(string, stri
 
 proc pump(a, b: AsyncSocket) {.async.} =
   try:
-    while true:
+    while not a.isClosed and not b.isClosed:
       # raw fd I/O: AsyncSocket.recv on a buffered socket waits for the full size
       let d = await recv(AsyncFD(a.getFd()), 65536)
       if d.len == 0: break
       await send(AsyncFD(b.getFd()), d)
   except CatchableError:
     discard
-  a.close()
-  b.close()
+  safeClose(a)
+  safeClose(b)
 
 proc handleConnect(c: AsyncSocket, target: string) {.async.} =
   let hp = target.rsplit(':', 1)
@@ -254,16 +308,19 @@ proc handleConnect(c: AsyncSocket, target: string) {.async.} =
     logLine("CONNECT", target, "403 not allowlisted")
     await c.reply(403, "Forbidden", "text/plain", "forbidden by egress policy\n")
     return
-  let ip = resolveV4(host, port)
-  if ip.len == 0:
+  let ips = resolveV4All(host, port)
+  if ips.len == 0:
     logLine("CONNECT", target, "502 dns failure")
     await c.reply(502, "Bad Gateway", "text/plain", "dns failure\n")
     return
-  # wildcard matches must not resolve to private/loopback/metadata addresses
-  if privateV4(ip) and not exact:
-    logLine("CONNECT", target, "403 resolves to private address")
-    await c.reply(403, "Forbidden", "text/plain", "forbidden by egress policy\n")
-    return
+  # wildcard matches must not resolve to ANY private/loopback/metadata address
+  if not exact:
+    for ip in ips:
+      if privateV4(ip):
+        logLine("CONNECT", target, "403 resolves to private address")
+        await c.reply(403, "Forbidden", "text/plain", "forbidden by egress policy\n")
+        return
+  let ip = ips[0]
   let up = newAsyncSocket()
   try:
     let f = up.connect(ip, Port(port))
@@ -316,6 +373,7 @@ proc handleClient(c: AsyncSocket) {.async.} =
         break
     var hdrs: seq[(string, string)]
     var clen = 0
+    var seenClen = false
     for l in lines[1 .. ^1]:
       let i = l.find(':')
       if i <= 0: continue
@@ -324,6 +382,10 @@ proc handleClient(c: AsyncSocket) {.async.} =
       hdrs.add (k, v)
       case k.toLowerAscii
       of "content-length":
+        if seenClen:
+          await c.reply(400, "Bad Request", "text/plain", "duplicate content-length\n")
+          return
+        seenClen = true
         try: clen = parseInt(v)
         except ValueError:
           await c.reply(400, "Bad Request", "text/plain", "bad content-length\n")
@@ -346,7 +408,15 @@ proc handleClient(c: AsyncSocket) {.async.} =
     logLine("ERR", e.msg.splitLines()[0])
   finally:
     dec clients
-    c.close()
+    safeClose(c)
+
+proc rejectBusy(c: AsyncSocket) {.async.} =
+  try:
+    await c.reply(503, "Service Unavailable", "text/plain", "busy\n")
+  except CatchableError:
+    discard
+  finally:
+    safeClose(c)
 
 proc serve() {.async.} =
   let s = newAsyncSocket()
@@ -358,8 +428,7 @@ proc serve() {.async.} =
   while true:
     let c = await s.accept()
     if clients >= MaxClients:
-      asyncCheck c.reply(503, "Service Unavailable", "text/plain", "busy\n")
-      c.close()
+      asyncCheck rejectBusy(c)
     else:
       asyncCheck handleClient(c)
 
@@ -378,7 +447,7 @@ when isMainModule:
     inc i
   rules = loadRules(path)
   if listenOverride.len > 0:
-    let lp = listenOverride.rsplit(':', 1)
-    rules.host = lp[0]
-    rules.port = parseInt(lp[1])
+    let hp = parseHostPort(listenOverride)
+    rules.host = hp.host
+    rules.port = hp.port
   waitFor serve()

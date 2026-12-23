@@ -37,9 +37,9 @@ echo "$out" | grep -q 'SECRET_IN_ENV False' && pass "c3 injected value not visib
 echo "$out" | grep -q 'FAKE-demo' && bad "c4 secret leaked in output" || pass "c4 secret absent from output"
 echo "== proxy exposure"
 if [ -n "$HERMES" ]; then
-  tn "d1 existing sandbox ($HERMES) cannot reach the proxy"  docker exec $HERMES python3 -c "$PYCONN" $PROXY_IP 8899
-  t  "d2 existing sandbox still has its own network access"  docker exec $HERMES python3 -c 'import urllib.request; urllib.request.urlopen("https://example.com", timeout=8)'
-  docker inspect $HERMES --format '{{json .NetworkSettings.Networks}}' | grep -q sbx-iso && bad "d3 existing sandbox untouched" || pass "d3 existing sandbox not attached to sbx-iso"
+  tn "d1 existing sandbox ($HERMES) cannot reach the proxy"  docker exec "$HERMES" python3 -c "$PYCONN" "$PROXY_IP" 8899
+  t  "d2 existing sandbox still has its own network access"  docker exec "$HERMES" python3 -c 'import urllib.request; urllib.request.urlopen("https://example.com", timeout=8)'
+  docker inspect "$HERMES" --format '{{json .NetworkSettings.Networks}}' | grep -q sbx-iso && bad "d3 existing sandbox untouched" || pass "d3 existing sandbox not attached to sbx-iso"
 fi
 pip=$(docker inspect $P --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}')
 echo "   proxy networks: $pip"

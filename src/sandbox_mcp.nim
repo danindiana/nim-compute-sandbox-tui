@@ -24,7 +24,9 @@ type Cfg = object
   container, execPath, workdir, bin, dir, proxy: string
   maxTimeout: int
 
-var cfg = Cfg(execPath: "/workspace/hermes-sessions/safetybox/real/sandbox_tui", maxTimeout: 60)
+var
+  cfg = Cfg(execPath: "/workspace/hermes-sessions/safetybox/real/sandbox_tui", maxTimeout: 60)
+  reqSeq = 0
 
 proc logErr(s: string) = stderr.writeLine "[sandbox_mcp] " & s
 
@@ -59,10 +61,14 @@ proc tools(): JsonNode = %*{"tools": [
 
 proc runnerCmd(args: seq[string], codeFile, outFile, errFile: string): string =
   ## shell line that runs sandbox_tui (in the container, or locally in --local mode)
-  var parts: seq[string]
+  var parts: seq[string] = @["exec"]
   if cfg.local:
-    if cfg.dir.len > 0: parts.add "env SANDBOX_DIR=" & quoteShell(cfg.dir)
-    if cfg.proxy.len > 0: parts.add "env SANDBOX_PROXY=" & quoteShell(cfg.proxy)
+    var envAssigns: seq[string]
+    if cfg.dir.len > 0: envAssigns.add "SANDBOX_DIR=" & quoteShell(cfg.dir)
+    if cfg.proxy.len > 0: envAssigns.add "SANDBOX_PROXY=" & quoteShell(cfg.proxy)
+    if envAssigns.len > 0:
+      parts.add "env"
+      parts.add envAssigns
     parts.add quoteShell(cfg.bin)
   else:
     parts.add "docker exec -i"
@@ -75,7 +81,8 @@ proc runnerCmd(args: seq[string], codeFile, outFile, errFile: string): string =
   result = parts.join(" ") & inRedir & " > " & quoteShell(outFile) & " 2> " & quoteShell(errFile)
 
 proc delegate(args: seq[string], code: string, wallSec: int): tuple[ok: bool, stdoutText, err: string] =
-  let tmp = getTempDir() / ("sbxmcp-" & $getCurrentProcessId() & "-" & $int(epochTime() * 1000))
+  inc reqSeq
+  let tmp = getTempDir() / ("sbxmcp-" & $getCurrentProcessId() & "-" & $reqSeq & "-" & $int(epochTime() * 1000))
   createDir(tmp)
   defer: removeDir(tmp)
   let codeFile = if code.len > 0: tmp / "code" else: ""
@@ -170,7 +177,9 @@ when isMainModule:
     of "--bin": cfg.bin = val()
     of "--dir": cfg.dir = val()
     of "--proxy": cfg.proxy = val()
-    of "--max-timeout": cfg.maxTimeout = parseInt(val())
+    of "--max-timeout":
+      try: cfg.maxTimeout = parseInt(val())
+      except ValueError: quit("--max-timeout must be an integer 1..600", 2)
     of "-h", "--help":
       echo "usage: sandbox_mcp --container NAME [--exec-path P] [--workdir D] [--proxy H:P] [--max-timeout S]\n       sandbox_mcp --local --bin PATH [--dir D] (tests only)"
       quit 0

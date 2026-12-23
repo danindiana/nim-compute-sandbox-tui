@@ -38,6 +38,17 @@ r = run("python", "x = 1\n" * 1, d, timeout=700, expect_rc=2)
 check("J7 timeout > 600 rejected (rc 2)", r.get("_rc") == 2, r)
 big = subprocess.run([TUI, "--run", "python", "--dir", d], input="#" * 250_000, capture_output=True, text=True)
 check("J8 oversized code rejected (rc 2)", big.returncode == 2, big.stderr)
+bad_t = subprocess.run([TUI, "--run", "python", "--timeout", "abc", "--dir", d], input="print(1)\n", capture_output=True, text=True)
+check("J9 non-integer --timeout rejected cleanly (rc 2)", bad_t.returncode == 2 and "Traceback" not in bad_t.stderr, bad_t.stderr)
+udp = run("python", "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.sendto(b'hi', ('1.1.1.1', 53))\n", d)
+check("J10 python UDP sendto blocked by soft guard", udp.get("status") == "error" and "network disabled" in udp.get("output", ""), udp)
+
+# --- concurrent runs sharing baseDir (atomic guard write)
+import concurrent.futures
+with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    futs = [ex.submit(run, "python", f"print({i}*2)\n", d, session=f"conc{i}") for i in range(6)]
+    res_list = [f.result() for f in futs]
+check("C1 6 concurrent runs sharing baseDir all succeed", all(x.get("status") == "ok" and x["output"].strip() == str(i * 2) for i, x in enumerate(res_list)), res_list)
 
 # --- process-group kill
 run("python", "import subprocess, time\nsubprocess.Popen(['sleep','3171'])\ntime.sleep(60)\n", d, timeout=2)

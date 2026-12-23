@@ -28,6 +28,11 @@ def _gai(host, *a, **k):
     return _ogai(host, *a, **k)
 _s.socket.connect = _connect
 _s.socket.connect_ex = _connect_ex
+_s.socket.getaddrinfo = _gai
+def _sendto(self, *a, **k): _deny()
+_s.socket.sendto = _sendto
+if hasattr(_s.socket, "sendmsg"):
+    _s.socket.sendmsg = _sendto
 _s.getaddrinfo = _gai
 import runpy, sys
 sys.argv = [sys.argv[1]]
@@ -103,6 +108,17 @@ proc netLabel*(sb: Sandbox): string =
   of "proxy": "proxy " & sb.proxyAddr
   else: "off (soft guard)"
 
+proc writeGuardAtomic(path, content: string) =
+  ## Avoid racing concurrent sandbox_tui runs that share baseDir.
+  if fileExists(path):
+    try:
+      if readFile(path) == content: return
+    except IOError:
+      discard
+  let tmp = path & ".tmp." & $getCurrentProcessId()
+  writeFile(tmp, content)
+  moveFile(tmp, path)
+
 proc runCode*(sb: Sandbox, lng, code: string, onChunk: proc(s: string) = nil): Run =
   ## Runs one snippet. onChunk (optional) receives output as it appears.
   let sdir = sb.sessionDir
@@ -115,8 +131,8 @@ proc runCode*(sb: Sandbox, lng, code: string, onChunk: proc(s: string) = nil): R
   let src = sdir / ("snippet" & ext)
   let outp = sdir / "snippet.out"
   writeFile(src, code)
-  writeFile(sb.baseDir / "guard.py", PyGuard)
-  writeFile(sb.baseDir / "guard.js", JsGuard)
+  writeGuardAtomic(sb.baseDir / "guard.py", PyGuard)
+  writeGuardAtomic(sb.baseDir / "guard.js", JsGuard)
   removeFile(outp)
   result.lang = lng
   result.code = code
