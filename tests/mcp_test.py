@@ -102,6 +102,10 @@ try:
     check("V9 malformed JSON -> -32700, server survives", json.loads(line)["error"]["code"] == -32700 and rpc("ping").get("result") == {}, line)
     r = rpc("tools/call", {"name": "run_code", "arguments": "oops"})
     check("V10 non-object arguments -> -32602", r.get("error", {}).get("code") == -32602, r)
+    r = rpc("tools/call", "not-an-object")
+    check("V11 non-object params -> -32602 without crashing server", r.get("error", {}).get("code") == -32602 and rpc("ping").get("result") == {}, r)
+    res, text, _ = tool("run_code", lang="python", code="print(1)", net=42)
+    check("V12 non-string net -> isError", res["isError"] is True, text)
 
     if not container:
         res, text, _ = tool("list_gateways")

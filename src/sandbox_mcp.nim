@@ -106,11 +106,15 @@ proc delegate(args: seq[string], code: string, wallSec: int): tuple[ok: bool, st
   if not result.ok: result.err = "runner exited " & $rc & (if e.len > 0: ": " & e[0 ..< min(e.len, 300)] else: "")
 
 proc callRunCode(a: JsonNode): JsonNode =
+  if a.hasKey("net") and a["net"].kind != JString:
+    return toolText("net must be 'off' or 'proxy' ('on' is not available through MCP)", true)
+  if a.hasKey("session") and a["session"].kind != JString:
+    return toolText("invalid session name (letters, digits, _ or -, max 32)", true)
   let lang = a{"lang"}.getStr()
   let code = a{"code"}.getStr()
   let net = a{"net"}.getStr("off")
   let session = a{"session"}.getStr("default")
-  let timeout = if a.hasKey("timeout_s"): a["timeout_s"].getInt(-1) else: 10
+  let timeout = if a.hasKey("timeout_s"): (if a["timeout_s"].kind == JInt: a["timeout_s"].getInt(-1) else: -1) else: 10
   if lang notin ["python", "js", "sql"]: return toolText("invalid lang (python | js | sql)", true)
   if code.len == 0: return toolText("code is required", true)
   if code.len > MaxCode: return toolText("code too large (max " & $MaxCode & " bytes)", true)
@@ -153,8 +157,11 @@ proc handle(msg: JsonNode): JsonNode =
   of "ping": return ok(id, newJObject())
   of "tools/list": return ok(id, tools())
   of "tools/call":
-    let name = msg{"params", "name"}.getStr()
-    let args = if msg{"params"}.hasKey("arguments"): msg["params"]["arguments"] else: newJObject()
+    let params = msg{"params"}
+    if params.isNil or params.kind != JObject:
+      return err(id, -32602, "params must be an object")
+    let name = params{"name"}.getStr()
+    let args = if params.hasKey("arguments"): params["arguments"] else: newJObject()
     if args.kind != JObject: return err(id, -32602, "arguments must be an object")
     case name
     of "run_code": return ok(id, callRunCode(args))

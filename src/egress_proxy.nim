@@ -13,7 +13,7 @@
 # any occurrence of an injected value in an upstream response body is redacted.
 # NOT a hardening claim by itself: secret isolation only holds if sandboxed code cannot
 # read the rules file or reach the network any other way (see README, deployment).
-import algorithm, asyncdispatch, asyncnet, httpclient, json, net, nativesockets,
+import algorithm, asyncdispatch, asyncnet, asyncstreams, httpclient, json, net, nativesockets,
        os, strutils, tables, times, uri
 
 const
@@ -204,7 +204,7 @@ proc handleGateway(c: AsyncSocket, meth, target: string, hdrs: seq[(string, stri
     tail = rest0[slash .. ^1]
   elif qmark >= 0:
     alias = rest0[0 ..< qmark]
-    tail = "/" & rest0[qmark .. ^1]
+    tail = rest0[qmark .. ^1]
   else:
     alias = rest0
     tail = ""
@@ -213,6 +213,9 @@ proc handleGateway(c: AsyncSocket, meth, target: string, hdrs: seq[(string, stri
     await c.reply(404, "Not Found", "text/plain", "unknown gateway alias\n")
     return
   let gw = rules.gateways[alias]
+  # If query-only tail and upstream has no path component, prepend "/" so HTTP request-target is "/?..."
+  if tail.startsWith("?") and parseUri(gw.upstream).path.len == 0:
+    tail = "/" & tail
   if badPath(tail):
     logLine("GW", alias, "400 bad path")
     await c.reply(400, "Bad Request", "text/plain", "bad path\n")
@@ -262,15 +265,35 @@ proc handleGateway(c: AsyncSocket, meth, target: string, hdrs: seq[(string, stri
       await c.reply(504, "Gateway Timeout", "text/plain", "upstream timeout\n")
       return
     let resp = fut.read()
-    let bf = resp.body
-    if not await withTimeout(bf, UpstreamTimeoutMs):
-      await c.reply(504, "Gateway Timeout", "text/plain", "upstream body timeout\n")
-      return
-    var rb = bf.read()
-    if rb.len > gw.maxResponse:
-      logLine("GW", alias, pathOnly, "502 response too large")
-      await c.reply(502, "Bad Gateway", "text/plain", "upstream response too large\n")
-      return
+    # Reject declared oversized responses BEFORE reading body into memory (OOM protection).
+    if resp.headers.hasKey("content-length"):
+      try:
+        let declLen = parseInt($resp.headers["content-length"])
+        if declLen > gw.maxResponse:
+          logLine("GW", alias, pathOnly, "502 response too large (declared)")
+          await c.reply(502, "Bad Gateway", "text/plain", "upstream response too large\n")
+          return
+      except ValueError:
+        discard
+    # Read body in bounded chunks so chunked/unbounded responses cannot OOM the proxy.
+    var rb = newStringOfCap(min(gw.maxResponse, 65536))
+    let bodyDeadline = epochTime() + float(UpstreamTimeoutMs) / 1000.0
+    while true:
+      let leftMs = int((bodyDeadline - epochTime()) * 1000.0)
+      if leftMs <= 0:
+        await c.reply(504, "Gateway Timeout", "text/plain", "upstream body timeout\n")
+        return
+      let rf = resp.bodyStream.read()
+      if not await withTimeout(rf, leftMs):
+        await c.reply(504, "Gateway Timeout", "text/plain", "upstream body timeout\n")
+        return
+      let (hasData, chunk) = rf.read()
+      if not hasData: break
+      if rb.len + chunk.len > gw.maxResponse:
+        logLine("GW", alias, pathOnly, "502 response too large")
+        await c.reply(502, "Bad Gateway", "text/plain", "upstream response too large\n")
+        return
+      rb.add chunk
     rb = redact(rb)
     let ct = resp.headers.getOrDefault("content-type", @["application/octet-stream"].HttpHeaderValues)
     let code = resp.code.int
@@ -360,15 +383,16 @@ proc handleClient(c: AsyncSocket) {.async.} =
       lines.add l.strip(chars = {'\r', '\L'}, leading = false)
     if lines.len == 0: return
     let rl = lines[0].splitWhitespace()
-    if rl.len != 3 or not rl[2].startsWith("HTTP/1."):
+    if rl.len != 3 or rl[2] notin ["HTTP/1.0", "HTTP/1.1"]:
       await c.reply(400, "Bad Request", "text/plain", "bad request line\n")
       return
     let meth = rl[0].toUpperAscii
     var target = rl[1]
-    # absolute-form request addressed to this proxy itself (clients that proxy the gateway URL)
+    # absolute-form request addressed to this proxy itself (case-insensitive scheme/host match)
+    let targetLower = target.toLowerAscii
     for pre in ["http://127.0.0.1:" & $rules.port, "http://localhost:" & $rules.port,
-                "http://" & rules.host & ":" & $rules.port]:
-      if target.startsWith(pre & "/"):
+                "http://" & rules.host.toLowerAscii & ":" & $rules.port]:
+      if targetLower.startsWith(pre & "/"):
         target = target[pre.len .. ^1]
         break
     var hdrs: seq[(string, string)]

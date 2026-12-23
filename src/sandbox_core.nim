@@ -5,17 +5,18 @@
 #   - its own session directory (cwd, HOME, session.db) with a soft size quota,
 #   - a timeout that kills the WHOLE process group (children included),
 #   - a soft network guard (off | proxy | on); see README: not a security boundary.
-import os, osproc, strutils, times, posix
+import std/monotimes, os, osproc, strutils, times, posix
 
 const
   MaxOutput* = 20_000          # bytes of output kept per run
   PyGuard = """import socket as _s, os
 _allow = os.environ.get("SANDBOX_ALLOW", "")
-_ah, _, _ap = _allow.partition(":")
+_ah, _, _ap = _allow.rpartition(":")
+_ah = _ah.strip("[]")
 def _deny(*a, **k):
     raise OSError("network disabled in sandbox (use :net proxy or :net on)")
 def _ok(addr):
-    return bool(_allow) and isinstance(addr, tuple) and str(addr[0]) in (_ah, "localhost") and str(addr[1]) == _ap
+    return bool(_allow) and isinstance(addr, tuple) and len(addr) >= 2 and str(addr[0]) in (_ah, "localhost") and str(addr[1]) == _ap
 _oc, _oce, _ogai = _s.socket.connect, _s.socket.connect_ex, _s.getaddrinfo
 def _connect(self, addr):
     if not _ok(addr): _deny()
@@ -40,7 +41,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 """
   JsGuard = """const net = require('net'), dns = require('dns');
 const allow = process.env.SANDBOX_ALLOW || '';
-const [ah, ap] = [allow.split(':')[0], allow.split(':')[1]];
+const _ci = allow.lastIndexOf(':');
+const ah = _ci >= 0 ? allow.slice(0, _ci).replace(/^\[|\]$/g, '') : '';
+const ap = _ci >= 0 ? allow.slice(_ci + 1) : '';
 const deny = () => { throw new Error('network disabled in sandbox (use :net proxy or :net on)'); };
 const hostOk = (h) => allow && (h === ah || h === 'localhost');
 const origConnect = net.Socket.prototype.connect;
@@ -99,8 +102,9 @@ proc listSessions*(sb: Sandbox): seq[(string, int64)] =
       if kind == pcDir: result.add (p.extractFilename, dirSize(p))
 
 proc wipeSession*(sb: Sandbox) =
+  if not validSession(sb.session): return
   let d = sb.sessionDir
-  if dirExists(d) and d.startsWith(sb.baseDir / "sessions"): removeDir(d)
+  if dirExists(d) and d.startsWith(sb.baseDir / "sessions" & DirSep): removeDir(d)
 
 proc netLabel*(sb: Sandbox): string =
   case sb.netMode
@@ -116,8 +120,14 @@ proc writeGuardAtomic(path, content: string) =
     except IOError:
       discard
   let tmp = path & ".tmp." & $getCurrentProcessId()
-  writeFile(tmp, content)
-  moveFile(tmp, path)
+  try:
+    writeFile(tmp, content)
+    moveFile(tmp, path)
+  except CatchableError:
+    if fileExists(tmp):
+      try: removeFile(tmp)
+      except OSError: discard
+    raise
 
 proc runCode*(sb: Sandbox, lng, code: string, onChunk: proc(s: string) = nil): Run =
   ## Runs one snippet. onChunk (optional) receives output as it appears.
@@ -176,7 +186,7 @@ proc runCode*(sb: Sandbox, lng, code: string, onChunk: proc(s: string) = nil): R
     else:
       cmd = pre & " python3 -u " & quoteShell(src) & redir
 
-  let t0 = epochTime()
+  let t0 = getMonoTime()
   let p = startProcess("/bin/sh", args = ["-c", cmd], options = {poUsePath})
   let pid = p.processID
   var pos = 0
@@ -200,10 +210,10 @@ proc runCode*(sb: Sandbox, lng, code: string, onChunk: proc(s: string) = nil): R
         if onChunk != nil and buf.len > 0: onChunk(buf)
     if size > pos and acc.len >= MaxOutput: truncd = true
 
-  let deadline = t0 + float(sb.timeoutSec)
+  let deadline = t0 + initDuration(seconds = sb.timeoutSec)
   while p.running:
     drain()
-    if epochTime() >= deadline:
+    if getMonoTime() >= deadline:
       result.timedOut = true
       break
     sleep(40)
@@ -215,7 +225,7 @@ proc runCode*(sb: Sandbox, lng, code: string, onChunk: proc(s: string) = nil): R
   discard posix.kill(Pid(-pid), SIGKILL)
   p.close()
   drain()
-  result.secs = epochTime() - t0
+  result.secs = float(inNanoseconds(getMonoTime() - t0)) / 1_000_000_000.0
   result.output = acc
   result.truncated = truncd
   if truncd: result.output.add "\n[output truncated]"
