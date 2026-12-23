@@ -90,6 +90,7 @@ try:
     q = raw("GET /gw/mock?hello=world HTTP/1.1\r\nHost: x\r\n\r\n")
     check("D3 query without trailing slash reaches upstream intact", status(q) == 200 and q.endswith(b"path=/?hello=world"), q[:140])
     check("E12 invalid HTTP version 1.9 rejected 400", status(raw("GET /gw/mock/ok HTTP/1.9\r\n\r\n")) == 400)
+    check("E13 CONNECT with Content-Length rejected 400", status(raw("CONNECT 127.0.0.1:%d HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello" % MOCK_PORT)) == 400)
     up_abs = raw("GET HTTP://127.0.0.1:%d/gw/mock/ok HTTP/1.1\r\nHost: x\r\n\r\n" % PROXY_PORT)
     check("D4 uppercase absolute-URI targeting proxy accepted", status(up_abs) == 200 and up_abs.endswith(b"authorized"), up_abs[:120])
 
